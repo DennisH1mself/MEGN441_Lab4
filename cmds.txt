@@ -43,6 +43,8 @@ ros2 launch delivery_sequencer full_system_launch.py
 ros2 launch rosbot_nav rviz_launch.py
 ros2 topic echo /clicked_point
 ros2 action send_goal /find_and_pick rosbot_msgs/action/FindAndPick \
-"{mode: pick, estimated_x: -3.602843999862671, estimated_y: -2.2334811687469482, block_color: red}" \
+"{mode: pick, estimated_x: 3.9370932579040527, estimated_y: -5.474931240081787, block_color: red}" \
 --feedback
 
+ros2 param set /sequencer delivery_pose "[-0.33746927976608276, -0.674988865852356, 0.0]"
+ros2 param set /sequencer place_target "[0.28, 0.0, 0.06, 0.0, -45.0]"

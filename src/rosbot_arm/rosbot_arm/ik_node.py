@@ -67,7 +67,7 @@ class IKNode(Node):
         self.publisher = self.create_publisher(
             JointControl, '/joint_control', 10)
         self.open_grip = 100
-        self.close_grip = 500
+        self.close_grip = 520
         self.last_angles = None
         self.cur_grip = self.open_grip
         self.stow_position = IKTarget(
@@ -118,10 +118,16 @@ class IKNode(Node):
             if goal_handle.is_cancel_requested:
                 raise ActionCanceled()
             angles = inverse_kinematics(goal_handle.request)
-            inverse_kinematics(self.stow_position)
+            stow_angles = inverse_kinematics(self.stow_position)
             feedback.in_range = True
 
-            self.write_joints(angles, self.open_grip)
+            fully_open = 0
+            self.write_joints(stow_angles, fully_open)
+            feedback.status = 'Opening gripper before reaching'
+            goal_handle.publish_feedback(feedback)
+            await self.pause(goal_handle)
+
+            self.write_joints(angles, fully_open)
             feedback.status = 'Moving to pick position'
             goal_handle.publish_feedback(feedback)
             await self.pause(goal_handle)

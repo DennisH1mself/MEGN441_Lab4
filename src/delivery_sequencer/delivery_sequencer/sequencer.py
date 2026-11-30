@@ -18,6 +18,9 @@ from tf2_geometry_msgs import do_transform_point
 from tf2_ros import Buffer, TransformListener, TransformException
 
 
+PICKUP_REACH_MARGIN = 0.03  # Metres of spare forward reach before stopping.
+
+
 class SequencerState(Enum):
     WAITING_FOR_INPUT = 0
     MOVING_TO_BLOCK_ESTIMATE = 1
@@ -43,6 +46,7 @@ class Sequencer(Node):
         self.approach_block = None
         # Required for place/both: map [x, y, yaw] and arm [x, y, z, roll, pitch].
         self.declare_parameter('delivery_pose', Parameter.Type.DOUBLE_ARRAY)
+        self.declare_parameter('dropoff_radius', 0.25)  # Metres from delivery_pose.
         self.declare_parameter('place_target', Parameter.Type.DOUBLE_ARRAY)
         self.declare_parameter('pick_pitch', -45.0)
 
@@ -270,7 +274,7 @@ class Sequencer(Node):
             robot = self.tf_buffer.lookup_transform(
                 'map', 'base_footprint', Time()).transform.translation
             yaw = math.atan2(block.y - robot.y, block.x - robot.x)
-            stand_off = 0.25  # Metres from robot base to block; tune for the arm.
+            stand_off = 0.25 - PICKUP_REACH_MARGIN
 
             nav_goal = NavigateToPose.Goal()
             nav_goal.pose.header.frame_id = 'map'
@@ -365,6 +369,28 @@ class Sequencer(Node):
                 raise RuntimeError('Navigation server is not ready')
 
             x, y, yaw = pose
+            radius = self.get_parameter('dropoff_radius').value
+            if not math.isfinite(radius) or radius <= 0:
+                raise ValueError('dropoff_radius must be positive and finite')
+            inside_dropoff = False
+            nav_handle = None
+
+            def delivery_feedback(msg):
+                nonlocal inside_dropoff
+                current = msg.feedback.current_pose
+                if (inside_dropoff or goal_handle.is_cancel_requested or
+                        current.header.frame_id != 'map'):
+                    return
+                position = current.pose.position
+                distance = math.hypot(position.x - x, position.y - y)
+                if not math.isfinite(distance):
+                    return
+                self.publish_feedback(goal_handle, f'Distance to drop-off: {distance:.2f} m')
+                if distance <= radius:
+                    inside_dropoff = True
+                    if nav_handle is not None:
+                        nav_handle.cancel_goal_async()
+
             target = NavigateToPose.Goal()
             target.pose.header.frame_id = 'map'
             target.pose.header.stamp = self.get_clock().now().to_msg()
@@ -374,17 +400,18 @@ class Sequencer(Node):
             target.pose.pose.orientation.w = math.cos(yaw / 2.0)
             self.publish_feedback(goal_handle, 'Navigating to the delivery position')
             nav_handle = await self.navigation_client.send_goal_async(
-                target, feedback_callback=self.navigation_feedback_callback)
+                target, feedback_callback=delivery_feedback)
             if not nav_handle.accepted:
                 raise RuntimeError('Delivery navigation was rejected')
 
             self.navigation_goal = nav_handle
-            if goal_handle.is_cancel_requested:
+            if goal_handle.is_cancel_requested or inside_dropoff:
                 nav_handle.cancel_goal_async()
             response = await nav_handle.get_result_async()
             if goal_handle.is_cancel_requested:
                 return False
-            if response.status != GoalStatus.STATUS_SUCCEEDED:
+            stopped_at_dropoff = inside_dropoff and response.status == GoalStatus.STATUS_CANCELED
+            if response.status != GoalStatus.STATUS_SUCCEEDED and not stopped_at_dropoff:
                 raise RuntimeError('Delivery navigation failed')
 
             self.state = SequencerState.PLACING_BLOCK
@@ -446,7 +473,7 @@ class Sequencer(Node):
             raise ValueError('No recent block position available for picking')
         # Use the same calibrated target for the reach check and the pick.
         target = Move.Goal(
-            x=block.point.x, y=block.point.y + 0.02,
+            x=block.point.x, y=block.point.y + 0.04,  # Positive y is robot-left.
             z=block.point.z - 0.01, roll=0.0,
             pitch=float(self.get_parameter('pick_pitch').value))
         try:
@@ -456,6 +483,13 @@ class Sequencer(Node):
                 f'{error} Block target in base_footprint: '
                 f'x={target.x:.3f}, y={target.y:.3f}, z={target.z:.3f}, '
                 f'pitch={target.pitch:.1f}') from error
+        # Check the spare reach, then send the arm the measured block position.
+        try:
+            inverse_kinematics(Move.Goal(
+                x=target.x + PICKUP_REACH_MARGIN, y=target.y, z=target.z,
+                roll=target.roll, pitch=target.pitch))
+        except ValueError as error:
+            raise ValueError('Too far from block for a reliable grip') from error
         return target
 
     def get_block_position(self, target_frame):
@@ -531,11 +565,11 @@ class Sequencer(Node):
                     self.publish_feedback(
                         self.delivery_goal, 'Lost block position; stopping approach')
                     self.navigation_goal.cancel_goal_async()
-                return  # Keep approaching until IK accepts the actual target.
+                return  # Keep approaching until the block is inside the pickup range.
             self.block_in_range = True
             self.navigation_goal.cancel_goal_async()
             self.publish_feedback(
-                self.delivery_goal, 'Block is within arm reach; stopping approach')
+                self.delivery_goal, 'Block is inside pickup range; stopping approach')
             return
 
         if (self.state != SequencerState.MOVING_TO_BLOCK_ESTIMATE or
